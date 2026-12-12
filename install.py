@@ -1,6 +1,8 @@
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import hashlib
+import re
 import subprocess
 import os, sys
 
@@ -92,8 +94,47 @@ def download(url, path, name):
 if not os.path.exists(models_dir_path):
     os.makedirs(models_dir_path)
 
-if not os.path.exists(model_path):
+
+# Size + hash of the upstream file, so a truncated or LFS-pointer download is caught here
+# instead of surfacing later as a swap that silently does nothing. Same file and hash the
+# A1111 FaceSwapLab box verifies.
+INSWAPPER_SIZE = 554253681
+INSWAPPER_SHA256 = "e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af"
+
+
+def inswapper_is_intact(path):
+    if not os.path.exists(path) or os.path.getsize(path) != INSWAPPER_SIZE:
+        return False
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == INSWAPPER_SHA256
+
+
+def ensure_inswapper():
+    """Idempotent: a verified file is left alone, anything else is replaced and re-verified."""
+    if inswapper_is_intact(model_path):
+        return
+    if os.path.exists(model_path):
+        print(f"[ReActor] {model_name} is the wrong size or hash, replacing it")
+        os.remove(model_path)
     download(model_url, model_path, model_name)
+    if not inswapper_is_intact(model_path):
+        raise RuntimeError(
+            f"[ReActor] {model_name} failed verification after download "
+            f"(size={os.path.getsize(model_path) if os.path.exists(model_path) else 0}, "
+            f"expected {INSWAPPER_SIZE}). Delete it and retry."
+        )
+
+
+ensure_inswapper()
+
+# Provisioning hook: `python install.py --verify-only` proves the swap model is intact
+# without touching pip or the network. Used by the box postcheck.
+if "--verify-only" in sys.argv:
+    print(f"[ReActor] {model_name} verified: {model_path}")
+    sys.exit(0)
 
 with open(req_file) as file:
     try:
@@ -129,7 +170,11 @@ with open(req_file) as file:
             elif ">=" in package:
                 package_version = package.split('>=')[1]
                 strict = False
-            if not is_installed(package,package_version,strict):
+            # Distribution lookup needs the bare name: passing "albumentations>=1.4.16"
+            # raises PackageNotFoundError, which made every >= requirement re-run pip on
+            # every boot and drag in fresh transitive versions.
+            package_name = re.split(r"[<>=!~\[; ]", package, 1)[0]
+            if not is_installed(package_name,package_version,strict):
                 run_pip(package)
         except Exception as e:
             print(e)
