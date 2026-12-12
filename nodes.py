@@ -431,11 +431,13 @@ class reactor:
             self.face_boost_enabled = face_boost["enabled"]
             self.boost_model = face_boost["boost_model"]
             self.interpolation = face_boost["interpolation"]
+            self.upscale_model = face_boost.get("upscale_model")
             self.boost_model_visibility = face_boost["visibility"]
             self.boost_cf_weight = face_boost["codeformer_weight"]
             self.restore = face_boost["restore_with_main_after"]
         else:
             self.face_boost_enabled = False
+            self.upscale_model = None
 
         if faces_order is None:
             faces_order = self.faces_order
@@ -499,6 +501,7 @@ class reactor:
                 face_restore_visibility=self.boost_model_visibility,
                 codeformer_weight=self.boost_cf_weight,
                 interpolation=self.interpolation,
+                upscale_model=self.upscale_model,
             )
             result = batched_pil_to_tensor(p.init_images)
             # print(f"bbox={p.bbox}")
@@ -1635,6 +1638,9 @@ class ReActorFaceBoost:
                 "enabled": ("BOOLEAN", {"default": True, "label_off": "OFF", "label_on": "ON"}),
                 "boost_model": (get_model_names(get_restorers),),
                 "interpolation": (["Nearest","Bilinear","Bicubic","Lanczos"], {"default": "Bicubic"}),
+                # fork: learned upscale of the 128px swap before restore (FaceSwapLab's
+                # upscaler_name). "none" keeps the upstream bicubic path.
+                "boost_upscaler": (["none"] + folder_paths.get_filename_list("upscale_models"),),
                 "visibility": ("FLOAT", {"default": 1, "min": 0.1, "max": 1, "step": 0.05}),
                 "codeformer_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1, "step": 0.05}),
                 "restore_with_main_after": ("BOOLEAN", {"default": False}),
@@ -1645,11 +1651,12 @@ class ReActorFaceBoost:
     FUNCTION = "execute"
     CATEGORY = "🌌 ReActor/Face Swap"
 
-    def execute(self,enabled,boost_model,interpolation,visibility,codeformer_weight,restore_with_main_after):
+    def execute(self,enabled,boost_model,interpolation,boost_upscaler,visibility,codeformer_weight,restore_with_main_after):
         face_boost: dict = {
             "enabled": enabled,
             "boost_model": boost_model,
             "interpolation": interpolation,
+            "upscale_model": boost_upscaler,
             "visibility": visibility,
             "codeformer_weight": codeformer_weight,
             "restore_with_main_after": restore_with_main_after,

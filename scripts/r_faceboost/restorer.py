@@ -34,11 +34,53 @@ else:
     providers = ["CPUExecutionProvider"]
 
 
+_upscaler_cache = {}
+
+
+def upscale_crop_learned(cropped_face, upscale_model, device):
+    """Enlarge the 128px inswapper crop with a learned upscaler before restore.
+
+    This is FaceSwapLab's `upscaler_name` knob, and the reason its swaps looked sharper:
+    4x_foolhardy_Remacri on the fake face, then CodeFormer at 512, instead of a cv2 resize
+    into CodeFormer. Returns None on any problem (missing model, load failure) and the
+    caller keeps the bicubic path, so a bad name can never break a swap.
+    """
+    if not upscale_model or upscale_model == "none":
+        return None
+
+    model_path = folder_paths.get_full_path("upscale_models", upscale_model)
+    if not model_path:
+        logger.status(f"Upscale model '{upscale_model}' not in models/upscale_models, keeping bicubic")
+        return None
+
+    try:
+        upscaler = _upscaler_cache.get(model_path)
+        if upscaler is None:
+            import spandrel
+
+            sd = comfy.utils.load_torch_file(model_path, safe_load=True)
+            loaded = spandrel.ModelLoader().load_from_state_dict(sd)
+            upscaler = getattr(loaded, "model", loaded).eval()
+            # ponytail: one entry per path, kept for the process lifetime. A box runs one
+            # face upscaler; make this an LRU if that stops being true.
+            _upscaler_cache[model_path] = upscaler
+        upscaler = upscaler.to(device)
+
+        crop_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True).unsqueeze(0).to(device)
+        with torch.no_grad():
+            out = upscaler(crop_t).clamp(0, 1)
+        return tensor2img(out, rgb2bgr=True, min_max=(0, 1))
+    except Exception as error:
+        logger.status(f"Learned face upscale failed ({error}), keeping bicubic")
+        return None
+
+
 def get_restored_face(cropped_face,
                       face_restore_model,
                       face_restore_visibility,
                       codeformer_weight,
-                      interpolation: str = "Bicubic"):
+                      interpolation: str = "Bicubic",
+                      upscale_model: str = None):
 
     if interpolation == "Bicubic":
         interpolate = cv2.INTER_CUBIC
@@ -55,18 +97,25 @@ def get_restored_face(cropped_face,
     elif "2048" in face_restore_model.lower():
         face_size = 2048
 
+    device = model_management.get_torch_device()
+
     scale = face_size / cropped_face.shape[0]
-    
+
     logger.status(f"Boosting the Face with {face_restore_model} | Face Size is set to {face_size} with Scale Factor = {scale} and '{interpolation}' interpolation")
 
-    cropped_face = cv2.resize(cropped_face, (face_size, face_size), interpolation=interpolate)
+    # fork: learned upscale of the 128px swap first (FaceSwapLab's upscaler_name). Bicubic
+    # stays the default; this only fires when a boost upscaler is named on the node.
+    upscaled = upscale_crop_learned(cropped_face, upscale_model, device)
+    if upscaled is not None:
+        cropped_face = cv2.resize(upscaled, (face_size, face_size), interpolation=cv2.INTER_AREA)
+    else:
+        cropped_face = cv2.resize(cropped_face, (face_size, face_size), interpolation=interpolate)
 
     # For upscaling the base 128px face, I found bicubic interpolation to be the best compromise targeting antialiasing
     # and detail preservation. Nearest is predictably unusable, Linear produces too much aliasing, and Lanczos produces
     # too many hallucinations and artifacts/fringing.
 
     model_path = folder_paths.get_full_path("facerestore_models", face_restore_model)
-    device = model_management.get_torch_device()
 
     cropped_face_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True)
     normalize(cropped_face_t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
