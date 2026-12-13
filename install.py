@@ -146,16 +146,19 @@ with open(req_file) as file:
             print(f"CUDA {cuda_version}")
         elif torch.backends.mps.is_available() or hasattr(torch,'dml') or hasattr(torch,'privateuseone'):
             ort = "onnxruntime"
-        if cuda_version is not None and float(cuda_version)>=12 and torch.torch_version.__version__ <= "2.2.0": # CU12.x and torch<=2.2.0
-            print(f"Torch: {torch.torch_version.__version__}")
-            if not is_installed(ort,"1.17.0",False):
-                run_pip(ort,"--extra-index-url", "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/")
-        elif cuda_version is not None and float(cuda_version)>=12 and torch.torch_version.__version__ >= "2.4.0" : # CU12.x and latest torch
-            print(f"Torch: {torch.torch_version.__version__}")
-            if not is_installed(ort,"1.20.1",False): # latest ort-gpu
-                run_pip(ort,"-U")
-        elif not is_installed(ort,"1.16.1",False):
-            run_pip(ort, "-U")
+        # Pin the wheel to the CUDA/torch the venv actually runs. Asking pip for the newest
+        # onnxruntime-gpu lands on a build needing a newer CUDA (or cuDNN) than is present, and
+        # the failure is SILENT: ORT reports CUDAExecutionProvider as "available" but cannot
+        # create it, falls back to the CPU provider, and every swap crawls. Pin instead.
+        torch_ver = pv.parse(torch.torch_version.__version__.split("+")[0])
+        if cuda_version is not None and float(cuda_version) >= 12 and torch_ver <= pv.parse("2.2.0"):
+            ort_version = "1.17.0"
+        elif cuda_version is not None and float(cuda_version) >= 12:
+            ort_version = "1.22.0"
+        else:
+            ort_version = "1.16.1"
+        if not is_installed(ort, ort_version, False):
+            run_pip(f"{ort}=={ort_version}")
     except Exception as e:
         print(e)
         print(f"Warning: Failed to install {ort}, ReActor will not work.")
@@ -180,4 +183,61 @@ with open(req_file) as file:
             print(e)
             print(f"Warning: Failed to install {package}, ReActor will not work.")
             raise e
+
+
+def report_ort_providers():
+    """Prove the swap will run on the GPU, and say how to fix it when it will not.
+
+    `get_available_providers()` is not proof: a venv missing cuDNN 9 still lists
+    CUDAExecutionProvider, then fails to *create* it and silently swaps on the CPU. So build a
+    two-node model in memory and create a real CUDA session. That is the difference between
+    "looks fine" and the ~29s-per-swap CPU silent fallback this node has hit before.
+    """
+    try:
+        import onnxruntime as _ort
+    except Exception as error:
+        print(f"[ReActor] onnxruntime import failed: {error}")
+        return False
+
+    try:
+        import onnx
+        from onnx import TensorProto, helper
+
+        graph = helper.make_graph(
+            [helper.make_node("Add", ["a", "b"], ["c"])],
+            "reactor_ort_probe",
+            [helper.make_tensor_value_info("a", TensorProto.FLOAT, [1]),
+             helper.make_tensor_value_info("b", TensorProto.FLOAT, [1])],
+            [helper.make_tensor_value_info("c", TensorProto.FLOAT, [1])],
+        )
+        model = helper.make_model(
+            graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        _ort.set_default_logger_severity(3)
+        session = _ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+        if "CUDAExecutionProvider" in session.get_providers():
+            print(f"[ReActor] swap provider: GPU  {session.get_providers()}")
+            return True
+        raise RuntimeError(f"session landed on {session.get_providers()}")
+    except Exception as error:
+        print(f"[ReActor] WARNING: CUDA provider cannot be created ({error})")
+        print("[ReActor]   — face swaps WILL run on the CPU and crawl.")
+        print("[ReActor]   fix: pip install onnxruntime-gpu==1.22.0")
+        try:
+            import os as _os
+            import torch as _torch
+            cudnn = _os.path.join(_os.path.dirname(_os.path.dirname(_torch.__file__ or "")), "nvidia", "cudnn", "lib")
+            if _os.path.isdir(cudnn):
+                print("[ReActor]   if it fails on libcudnn.so.9, torch already ships it — put it on the path:")
+                print(f"[ReActor]   LD_LIBRARY_PATH={cudnn}")
+        except Exception:
+            pass
+        return False
+
+
+ort_on_gpu = report_ort_providers()
+
+if "--check-ort" in sys.argv:
+    sys.exit(0 if ort_on_gpu else 1)
+
 print("Ok")
