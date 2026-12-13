@@ -48,6 +48,9 @@ def upscale_crop_learned(cropped_face, upscale_model, device):
     if not upscale_model or upscale_model == "none":
         return None
 
+    if upscale_model == "LDSR":
+        return upscale_crop_ldsr(cropped_face, device)
+
     model_path = folder_paths.get_full_path("upscale_models", upscale_model)
     if not model_path:
         logger.status(f"Upscale model '{upscale_model}' not in models/upscale_models, keeping bicubic")
@@ -72,6 +75,31 @@ def upscale_crop_learned(cropped_face, upscale_model, device):
         return tensor2img(out, rgb2bgr=True, min_max=(0, 1))
     except Exception as error:
         logger.status(f"Learned face upscale failed ({error}), keeping bicubic")
+        return None
+
+
+def upscale_crop_ldsr(cropped_face, device):
+    """FaceSwapLab's `upscaler_name: LDSR` — a diffusion super-resolution of the crop.
+
+    Unlike the ESRGAN path this is not a single forward pass: LDSR runs a 100-step DDIM
+    loop on the crop (~2-6 s on a 3090 for a 128px square), which is why FaceSwapLab
+    defaults its crop upscaler to it. Any failure keeps bicubic.
+    """
+    from PIL import Image
+
+    from scripts.r_faceboost import ldsr_boost
+
+    try:
+        if not ldsr_boost.available():
+            logger.status("LDSR boost needs ComfyUI-Flowty-LDSR in custom_nodes, keeping bicubic")
+            return None
+        pil = Image.fromarray(cv2.cvtColor(cropped_face, cv2.COLOR_BGR2RGB))
+        out = ldsr_boost.upscale(pil)
+        image = cv2.cvtColor(np.asarray(out), cv2.COLOR_RGB2BGR)
+        logger.status(f"LDSR face upscale {cropped_face.shape[1]}x{cropped_face.shape[0]} -> {image.shape[1]}x{image.shape[0]}")
+        return image
+    except Exception as error:
+        logger.status(f"LDSR face upscale failed ({error}), keeping bicubic")
         return None
 
 

@@ -1640,7 +1640,7 @@ class ReActorFaceBoost:
                 "interpolation": (["Nearest","Bilinear","Bicubic","Lanczos"], {"default": "Bicubic"}),
                 # fork: learned upscale of the 128px swap before restore (FaceSwapLab's
                 # upscaler_name). "none" keeps the upstream bicubic path.
-                "boost_upscaler": (["none"] + folder_paths.get_filename_list("upscale_models"),),
+                "boost_upscaler": (["none", "LDSR"] + folder_paths.get_filename_list("upscale_models"),),
                 "visibility": ("FLOAT", {"default": 1, "min": 0.1, "max": 1, "step": 0.05}),
                 "codeformer_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1, "step": 0.05}),
                 "restore_with_main_after": ("BOOLEAN", {"default": False}),
